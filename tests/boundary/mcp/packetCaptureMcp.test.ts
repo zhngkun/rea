@@ -1,3 +1,5 @@
+import { unknownTarget } from "../../../src/domain/targetIdentity.js";
+import { canonicalOutputSchema } from "../../fixtures/canonicalOutputSchema.js";
 import { createEvidence } from "../../../src/domain/evidence.js";
 import { AnalysisCancelledError } from "../../../src/domain/analysisErrorCore.js";
 import { ProviderCleanupError } from "../../../src/domain/providerCleanupError.js";
@@ -7,43 +9,56 @@ import { expect, it, onTestFinished } from "vitest";
 import { Ajv2020 } from "ajv/dist/2020.js";
 import { createApplicationMcpHarness } from "../../fixtures/applicationMcpHarness.js";
 import { parseMcpToolError } from "../../fixtures/mcpToolError.js";
+import { parseMcpEvidenceBundle } from "../../fixtures/mcpEvidenceBundle.js";
 
-it("advertises valid target-free packet capture schemas and actionable missing-tool diagnostics", async () => {
-  const harness = await createApplicationMcpHarness({
-    serverOptions: { environment: {} },
-  });
-  onTestFinished(harness.close);
-  const tool = (await harness.client.listTools()).tools.find(
-    ({ name }) => name === "inspect_packet_capture",
-  );
-  if (tool?.outputSchema === undefined) throw new Error("Capture tool missing");
-  const ajv = new Ajv2020({ strict: false, validateFormats: false });
-  const inputSchema: Record<string, unknown> = tool.inputSchema;
-  const outputSchema: Record<string, unknown> = tool.outputSchema;
-  expect(ajv.validateSchema(inputSchema)).toBe(true);
-  expect(ajv.validateSchema(outputSchema)).toBe(true);
-  const input = {
-    path:
-      process.platform === "win32" ? "C:\\recording.pcap" : "/recording.pcap",
-    fields: ["ip.addr"],
-  };
-  expect(ajv.validate(inputSchema, input)).toBe(true);
-  expect(ajv.validate(inputSchema, { ...input, interface: "lo0" })).toBe(false);
-  const result = await harness.client.callTool({
-    name: tool.name,
-    arguments: input,
-  });
-  expect(parseMcpToolError(result)).toMatchObject({
-    error: {
-      code: "capability_unavailable",
-      details: {
-        operation: tool.name,
-        reason: expect.stringContaining("REA_TSHARK_COMMAND"),
+it.each(["inspect_packet_capture", "inspect_packet_fields"])(
+  "advertises valid target-free schemas and missing-tool diagnostics: %s",
+  async (name) => {
+    const harness = await createApplicationMcpHarness({
+      serverOptions: { environment: {} },
+    });
+    onTestFinished(harness.close);
+    const tool = (await harness.client.listTools()).tools.find(
+      (tool) => tool.name === name,
+    );
+    if (tool === undefined) throw new Error("Capture tool missing");
+    const ajv = new Ajv2020({ strict: false, validateFormats: false });
+    const inputSchema: Record<string, unknown> = tool.inputSchema;
+    const outputSchema: Record<string, unknown> = canonicalOutputSchema(
+      tool.name,
+    );
+    expect(ajv.validateSchema(inputSchema)).toBe(true);
+    expect(ajv.validateSchema(outputSchema)).toBe(true);
+    const input =
+      name === "inspect_packet_fields"
+        ? { query: "usb" }
+        : {
+            path:
+              process.platform === "win32"
+                ? "C:\\recording.pcap"
+                : "/recording.pcap",
+            fields: ["ip.addr"],
+          };
+    expect(ajv.validate(inputSchema, input)).toBe(true);
+    expect(ajv.validate(inputSchema, { ...input, interface: "lo0" })).toBe(
+      false,
+    );
+    const result = await harness.client.callTool({
+      name: tool.name,
+      arguments: input,
+    });
+    expect(parseMcpToolError(result)).toMatchObject({
+      error: {
+        code: "capability_unavailable",
+        details: {
+          operation: tool.name,
+          reason: expect.stringContaining("REA_TSHARK_COMMAND"),
+        },
       },
-    },
-  });
-  await harness.client.ping();
-});
+    });
+    await harness.client.ping();
+  },
+);
 
 it.each(["cancelled", "cleanup"])(
   "retains completed Evidence after %s failure",
@@ -54,7 +69,7 @@ it.each(["cancelled", "cleanup"])(
       fields: ["ip.addr"],
     };
     const evidence = createEvidence(
-      undefined,
+      unknownTarget("not-observed"),
       { id: "fixture", name: "Completed capture fixture", version: "1" },
       {
         operation: "inspect_packet_capture",
@@ -78,6 +93,9 @@ it.each(["cancelled", "cleanup"])(
             },
           );
     const packetCapture = new PacketCaptureService({
+      inspectFields: async () => {
+        throw new Error("Unexpected field discovery call");
+      },
       inspect: async () => err(failure),
       close: async () => {},
     });
@@ -108,9 +126,7 @@ it.each(["cancelled", "cleanup"])(
       arguments: {},
     });
     expect(bundle.isError).not.toBe(true);
-    expect(JSON.stringify(bundle.structuredContent)).toContain(
-      evidence.evidence_id,
-    );
+    expect(parseMcpEvidenceBundle(bundle).records).toContainEqual(evidence);
     expect(harness.session.evidenceById(evidence.evidence_id)).toEqual(
       evidence,
     );
@@ -120,6 +136,9 @@ it.each(["cancelled", "cleanup"])(
 it("rejects oversized selector expansion through the MCP boundary before invoking the provider", async () => {
   let calls = 0;
   const packetCapture = new PacketCaptureService({
+    inspectFields: async () => {
+      throw new Error("Unexpected field discovery call");
+    },
     inspect: async () => {
       calls++;
       return err(new AnalysisCancelledError("inspect_packet_capture"));
@@ -139,7 +158,21 @@ it("rejects oversized selector expansion through the MCP boundary before invokin
       display_filter: "界".repeat(8192),
     },
   });
-  expect(response.isError).toBe(true);
-  expect(JSON.stringify(response)).toContain("32 KiB");
+  expect(parseMcpToolError(response)).toMatchObject({
+    error: {
+      code: "invalid_request",
+      category: "invalid_input",
+      details: {
+        operation: "inspect_packet_capture",
+        issues: [
+          {
+            path: [],
+            reason: "invalid_value",
+            message: expect.stringContaining("32 KiB encoded argument budget"),
+          },
+        ],
+      },
+    },
+  });
   expect(calls).toBe(0);
 });

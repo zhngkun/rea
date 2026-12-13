@@ -1,17 +1,35 @@
 #!/usr/bin/env node
+import {
+  assertCanonicalOutput,
+  canonicalOutputSchema,
+} from "./lib/canonical-output-schema.mjs";
 import assert from "node:assert/strict";
-import { execFile } from "node:child_process";
+import { captureAddressSpaceVerifier } from "./lib/capture-verifier-address-space.mjs";
+import {
+  requireMcpEvidenceBundle,
+  requireMcpOutput,
+  requireMcpToolError,
+} from "./lib/mcp-verifier-results.mjs";
+import { estimateTokenCount } from "tokenx";
 import { createHash } from "node:crypto";
 import { readFile, writeFile, readdir } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import { fileURLToPath } from "node:url";
-import { promisify } from "node:util";
 import { Client } from "@modelcontextprotocol/client";
 import { StdioClientTransport } from "@modelcontextprotocol/client/stdio";
 import { Ajv2020 } from "ajv/dist/2020.js";
-import { PrivateRuntimeRoot } from "../dist/process/PrivateRuntimeRoot.js";
 import { parseEvidence } from "../dist/domain/evidence.js";
-import { createVerifierRun, completeVerifierRun } from "./lib/verifier-run.mjs";
+import {
+  VerifierFixture,
+  withVerifierFixture,
+} from "./lib/verifier-fixture.mjs";
+import {
+  assertVerifierCleanupComplete,
+  createVerifierRun,
+  completeVerifierRun,
+} from "./lib/verifier-run.mjs";
+import { createVerifierCommands } from "./lib/verify-commands.mjs";
+import { completeEvidenceClient } from "./lib/complete-evidence.mjs";
 
 if (process.platform !== "linux")
   throw new Error(
@@ -23,61 +41,125 @@ if (!isAbsolute(process.env.REA_SIGROK_COMMAND ?? ""))
   );
 const entrypoint =
   process.argv[2] ?? fileURLToPath(new URL("./rea.mjs", import.meta.url));
+// Read host limits before acquiring the root so a failure cannot leak it.
+const verifyAddressSpace = await captureAddressSpaceVerifier(
+  process.env.REA_SIGROK_COMMAND,
+  process.env.REA_SIGROK_PRLIMIT_COMMAND,
+);
 const run = createVerifierRun();
-const root = await PrivateRuntimeRoot.create({
+const commands = await createVerifierCommands();
+const root = await VerifierFixture.open({
   prefix: "rea-signal-verifier-",
 });
 const path = join(root.path, "recording with spaces.vcd");
 const pagedPath = join(root.path, "paged.vcd");
-const execute = promisify(execFile);
 const environment = {
   ...process.env,
   TMPDIR: root.path,
   TMP: root.path,
   TEMP: root.path,
 };
-const client = new Client({ name: "signal-recording-verifier", version: "1" });
+const client = completeEvidenceClient(
+  new Client({ name: "signal-recording-verifier", version: "1" }),
+);
+// Real sigrok refusals of an unknown decoder ID must name the caller's field.
+const assertRejectedSelector = (
+  response,
+  operation,
+  field,
+  expectedExitCode = 1,
+) => {
+  const error = requireMcpToolError(response);
+  assert.equal(error.code, "invalid_request");
+  assert.equal(error.details.operation, operation);
+  assert.deepEqual(
+    error.details.issues.map((issue) => issue.path),
+    [[field]],
+  );
+  assert.equal(error.details.captured_output.exit_code, expectedExitCode);
+  return error;
+};
 const transport = new StdioClientTransport({
   command: process.execPath,
   args: [entrypoint, "mcp"],
   env: environment,
   stderr: "pipe",
 });
-// Independently synthesize 9600-baud 8N1 samples at 1 MHz: bytes 52 45 41.
-const lines = [
-  "$timescale 1 us $end",
-  "$scope module logic $end",
-  "$var wire 1 ! RX $end",
-  "$upscope $end",
-  "$enddefinitions $end",
-  "#0",
-  "1!",
-];
-let tick = 1000;
-for (const byte of Buffer.from("REA")) {
-  for (const bit of [
-    0,
-    ...Array.from({ length: 8 }, (_, i) => (byte >> i) & 1),
-    1,
-  ]) {
-    lines.push(`#${tick}`, `${bit}!`);
-    tick += 104;
+// The MCP server child reads files under the root until it has exited.
+root.releaseAfter(() => client.close());
+root.releaseAfter(() => transport.close());
+root.releaseAfter(() => commands.close());
+let verifier;
+root.releaseAfter(async () => {
+  verifier = await completeVerifierRun(run);
+  assertVerifierCleanupComplete(verifier.process_lineage);
+});
+// Independently synthesize 9600-baud 8N1 samples at 1 MHz.
+const uartRecording = (bytes) => {
+  const lines = [
+    "$timescale 1 us $end",
+    "$scope module logic $end",
+    "$var wire 1 ! RX $end",
+    "$upscope $end",
+    "$enddefinitions $end",
+    "#0",
+    "1!",
+  ];
+  let tick = 1000;
+  for (const byte of bytes) {
+    for (const bit of [
+      0,
+      ...Array.from({ length: 8 }, (_, i) => (byte >> i) & 1),
+      1,
+    ]) {
+      lines.push(`#${tick}`, `${bit}!`);
+      tick += 104;
+    }
+    tick += 208;
   }
-  tick += 208;
-}
-lines.push(`#${tick + 1000}`, "1!");
-const source = lines.join("\n") + "\n";
+  lines.push(`#${tick + 1000}`, "1!");
+  return lines.join("\n") + "\n";
+};
+const assertDecodeCliEvidence = async (input, evidence) => {
+  const flags = Object.entries(input)
+    .filter(([key]) => key !== "path")
+    .flatMap(([key, value]) =>
+      key === "line_limit" && value === null
+        ? ["--all_lines"]
+        : [`--${key}`, String(value)],
+    );
+  const { stdout } = await commands.exec(
+    process.execPath,
+    [
+      entrypoint,
+      "decode-signal-recording",
+      input.path,
+      ...flags,
+      "--format",
+      "json",
+    ],
+    { env: environment, timeout: 60000, maxBuffer: 16 * 1024 * 1024 },
+  );
+  assert.equal(
+    parseEvidence(JSON.parse(stdout)).evidence_id,
+    evidence.evidence_id,
+  );
+};
+
+const source = uartRecording(Buffer.from("REA"));
 let cases = 0;
-try {
+const discoveryMeasurements = [];
+
+await withVerifierFixture(root, async () => {
   await writeFile(path, source);
   await client.connect(transport);
   const advertised = (await client.listTools()).tools.find(
     ({ name }) => name === "decode_signal_recording",
   );
-  assert.ok(advertised?.outputSchema);
+  assert.ok(advertised);
   const ajv = new Ajv2020({ strict: false, validateFormats: false });
   assert.ok(ajv.validateSchema(advertised.inputSchema));
-  assert.ok(ajv.validateSchema(advertised.outputSchema));
+  assert.ok(ajv.validateSchema(canonicalOutputSchema(advertised.name)));
   for (const extra of [
     { input_format: "vcd", annotations: "uart=rx-data" },
     {},
@@ -87,12 +169,10 @@ try {
       name: advertised.name,
       arguments: input,
     });
-    assert.notEqual(response.isError, true, JSON.stringify(response));
-    assert.ok(
-      ajv.validate(advertised.outputSchema, response.structuredContent),
-      JSON.stringify(ajv.errors),
+    assertCanonicalOutput(ajv, advertised, response);
+    const evidence = parseEvidence(
+      requireMcpOutput(response, "decode_signal_recording"),
     );
-    const evidence = parseEvidence(response.structuredContent);
     const report = evidence.normalized_result;
     for (const byte of ["52", "45", "41"])
       assert.match(
@@ -104,59 +184,44 @@ try {
       createHash("sha256").update(source).digest("hex"),
     );
     assert.equal(report.hardware_acquisition, "not-performed");
-    assert.equal(report.limits.address_space_bytes, 1073741824);
-    assert.equal(report.tool.configured_path, process.env.REA_SIGROK_COMMAND);
-    assert.equal(
-      report.resource_limiter.configured_path,
-      process.env.REA_SIGROK_PRLIMIT_COMMAND ?? "/usr/bin/prlimit",
+    verifyAddressSpace(report);
+    assert.equal(report.diagnostics, "");
+    await assertDecodeCliEvidence(input, evidence);
+    const bundle = requireMcpEvidenceBundle(
+      await client.callTool({
+        name: "get_evidence_bundle",
+        arguments: {},
+      }),
     );
     assert.ok(
-      report.resource_limiter.arguments.includes("--as=1073741824:1073741824"),
+      bundle.records.some(
+        (record) => record.evidence_id === evidence.evidence_id,
+      ),
     );
-    assert.equal(report.diagnostics, "");
-    const flags = Object.entries(input)
-      .filter(([key]) => key !== "path")
-      .flatMap(([key, value]) => [`--${key}`, value]);
-    const cli = JSON.parse(
-      (
-        await execute(
-          process.execPath,
-          [
-            entrypoint,
-            "decode-signal-recording",
-            path,
-            ...flags,
-            "--format",
-            "json",
-          ],
-          { env: environment, timeout: 60000, maxBuffer: 16 * 1024 * 1024 },
-        )
-      ).stdout,
-    );
-    assert.equal(parseEvidence(cli).evidence_id, evidence.evidence_id);
-    const bundle = await client.callTool({
-      name: "get_evidence_bundle",
-      arguments: {},
-    });
-    assert.ok(JSON.stringify(bundle).includes(evidence.evidence_id));
     assert.equal(await readFile(path, "utf8"), source);
     cases++;
   }
-  const pagedLines = lines.slice(0, 7);
-  let pagedTick = 1000;
-  for (const byte of Array.from({ length: 120 }, (_, i) => i)) {
-    for (const bit of [
-      0,
-      ...Array.from({ length: 8 }, (_, i) => (byte >> i) & 1),
-      1,
-    ]) {
-      pagedLines.push(`#${pagedTick}`, `${bit}!`);
-      pagedTick += 104;
-    }
-    pagedTick += 208;
-  }
-  pagedLines.push(`#${pagedTick + 1000}`, "1!");
-  const pagedSource = pagedLines.join("\n") + "\n";
+  const missingChannel = await client.callTool({
+    name: advertised.name,
+    arguments: {
+      path,
+      decoders: "uart:rx=REA_NO_SUCH_CHANNEL:baudrate=9600",
+      input_format: "vcd",
+    },
+  });
+  const channelError = assertRejectedSelector(
+    missingChannel,
+    advertised.name,
+    "decoders",
+    0,
+  );
+  assert.match(
+    channelError.details.captured_output.stderr,
+    /cli: No channel with name "REA_NO_SUCH_CHANNEL" found\./u,
+  );
+  assert.match(channelError.details.captured_output.stdout, /uart-1:/u);
+  cases++;
+  const pagedSource = uartRecording(Array.from({ length: 120 }, (_, i) => i));
   await writeFile(pagedPath, pagedSource);
   for (const [options, first, count] of [
     [{}, 0, 50],
@@ -174,12 +239,10 @@ try {
       name: advertised.name,
       arguments: input,
     });
-    assert.notEqual(response.isError, true, JSON.stringify(response));
-    assert.ok(
-      ajv.validate(advertised.outputSchema, response.structuredContent),
-      JSON.stringify(ajv.errors),
+    assertCanonicalOutput(ajv, advertised, response);
+    const evidence = parseEvidence(
+      requireMcpOutput(response, "decode_signal_recording"),
     );
-    const evidence = parseEvidence(response.structuredContent);
     const report = evidence.normalized_result;
     assert.deepEqual(report.output_window, {
       total_lines: 120,
@@ -198,43 +261,22 @@ try {
       observed,
       Array.from({ length: count }, (_, i) => first + i),
     );
-    const flags = Object.entries(input)
-      .filter(([key]) => key !== "path")
-      .flatMap(([key, value]) =>
-        key === "line_limit" && value === null
-          ? ["--all_lines"]
-          : [`--${key}`, String(value)],
-      );
-    const cli = JSON.parse(
-      (
-        await execute(
-          process.execPath,
-          [
-            entrypoint,
-            "decode-signal-recording",
-            pagedPath,
-            ...flags,
-            "--format",
-            "json",
-          ],
-          { env: environment, timeout: 60000, maxBuffer: 16 * 1024 * 1024 },
-        )
-      ).stdout,
-    );
-    assert.equal(parseEvidence(cli).evidence_id, evidence.evidence_id);
+    await assertDecodeCliEvidence(input, evidence);
     assert.equal(await readFile(pagedPath, "utf8"), pagedSource);
     cases++;
   }
-  for (const input of [
-    { path, decoders: "no_such_decoder" },
-    { path: join(root.path, "absent.vcd"), decoders: "uart" },
-    { path, decoders: "uart", driver: "demo" },
+  for (const [input, rejectedField] of [
+    [{ path, decoders: "no_such_decoder" }, "decoders"],
+    [{ path: join(root.path, "absent.vcd"), decoders: "uart" }],
+    [{ path, decoders: "uart", driver: "demo" }],
   ]) {
     const response = await client.callTool({
       name: advertised.name,
       arguments: input,
     });
-    assert.equal(response.isError, true);
+    if (rejectedField !== undefined)
+      assertRejectedSelector(response, advertised.name, rejectedField);
+    else requireMcpToolError(response);
     await client.ping();
     cases++;
   }
@@ -243,27 +285,142 @@ try {
     name: advertised.name,
     arguments: { path, decoders: "uart" },
   });
-  assert.equal(invalid.isError, true);
+  requireMcpToolError(invalid);
+  cases++;
+  const discoveryTool = (await client.listTools()).tools.find(
+    ({ name }) => name === "inspect_signal_decoders",
+  );
+  assert.ok(discoveryTool);
+  assert.ok(ajv.validateSchema(discoveryTool.inputSchema));
+  assert.ok(ajv.validateSchema(canonicalOutputSchema(discoveryTool.name)));
+  const nativeHelp = (
+    await commands.exec(
+      process.env.REA_SIGROK_COMMAND,
+      ["--dont-scan", "--protocol-decoders=uart", "--show"],
+      { env: environment, timeout: 30000, maxBuffer: 4 * 1024 * 1024 },
+    )
+  ).stdout.split(/\r?\n/);
+  if (nativeHelp.at(-1) === "") nativeHelp.pop();
+  const nativeCatalogText = (
+    await commands.exec(
+      process.env.REA_SIGROK_COMMAND,
+      ["--dont-scan", "--list-supported"],
+      { env: environment, timeout: 30000, maxBuffer: 4 * 1024 * 1024 },
+    )
+  ).stdout;
+  const catalogHeading = "Supported protocol decoders:\n";
+  assert.ok(nativeCatalogText.includes(catalogHeading));
+  // Independent native-output oracle, without importing the production parser.
+  const nativeCatalog = nativeCatalogText
+    .split(catalogHeading)[1]
+    .trim()
+    .split("\n")
+    .map((line) => {
+      const record = line.trimStart();
+      const separator = record.indexOf(" ");
+      assert.ok(separator > 0);
+      return {
+        id: record.slice(0, separator),
+        name: record.slice(separator).trimStart(),
+      };
+    });
+  assert.ok(nativeCatalog.length > 0);
+  for (const input of [
+    {},
+    { query: "UaRt" },
+    { limit: 1 },
+    { offset: 1, limit: 2 },
+    { limit: null },
+    { offset: nativeCatalog.length, limit: 2 },
+    { decoder: "uart" },
+    { decoder: "uart", query: "BaUd" },
+    { decoder: "uart", offset: 50, limit: null },
+    { decoder: "uart", query: "[" },
+    { query: "rea_no_such_decoder" },
+  ]) {
+    const started = performance.now();
+    const response = await client.callTool({
+      name: discoveryTool.name,
+      arguments: input,
+    });
+    assertCanonicalOutput(ajv, discoveryTool, response);
+    const evidence = parseEvidence(
+      requireMcpOutput(response, "inspect_signal_decoders"),
+    );
+    const report = evidence.normalized_result;
+    discoveryMeasurements.push({
+      input,
+      elapsed_ms: +(performance.now() - started).toFixed(2),
+      response_bytes: Buffer.byteLength(JSON.stringify(response)),
+      estimated_tokens_one_tool_request_response: estimateTokenCount(
+        JSON.stringify(discoveryTool) +
+          JSON.stringify(input) +
+          JSON.stringify(response),
+      ),
+    });
+    const nativeRecords = input.decoder
+      ? nativeHelp.map((text, i) => ({ line_number: i + 1, text }))
+      : nativeCatalog;
+    const matched = nativeRecords.filter((record) =>
+      ("text" in record ? record.text : `${record.id} ${record.name}`)
+        .toLowerCase()
+        .includes((input.query ?? "").toLowerCase()),
+    );
+    const offset = input.offset ?? 0;
+    const page = matched.slice(
+      offset,
+      input.limit === null ? undefined : offset + (input.limit ?? 50),
+    );
+    assert.deepEqual(input.decoder ? report.help_lines : report.decoders, page);
+    assert.deepEqual(input.decoder ? report.decoders : report.help_lines, []);
+    assert.deepEqual(report.output_window, {
+      unit: input.decoder ? "help-lines" : "decoders",
+      examined: nativeRecords.length,
+      matching: matched.length,
+      returned: page.length,
+      has_more: offset + page.length < matched.length,
+      // Verified selections fit one page; the page budget is covered by boundary tests.
+      record_budget_reached: false,
+    });
+    const flags = Object.entries(input).flatMap(([key, value]) =>
+      value === null ? ["--all"] : [`--${key}`, String(value)],
+    );
+    const cli = JSON.parse(
+      (
+        await commands.exec(
+          process.execPath,
+          [entrypoint, "inspect-signal-decoders", ...flags, "--format", "json"],
+          { env: environment, timeout: 60000, maxBuffer: 8 * 1024 * 1024 },
+        )
+      ).stdout,
+    );
+    assert.deepEqual(cli.normalized_result, report);
+    cases++;
+  }
+  const unavailable = await client.callTool({
+    name: discoveryTool.name,
+    arguments: { decoder: "rea_no_such_decoder" },
+  });
+  assertRejectedSelector(unavailable, discoveryTool.name, "decoder");
   cases++;
   await client.close();
   assert.deepEqual((await readdir(root.path)).sort(), [
     "paged.vcd",
     "recording with spaces.vcd",
   ]);
-} finally {
-  await client.close();
-  await transport.close();
-  await root.close();
-}
+});
 console.log(
   JSON.stringify(
     {
       status: "passed",
       cases,
+      discovery_measurements: discoveryMeasurements,
+      measurement_scope:
+        "Warm MCP server, fresh sigrok processes; tokenx estimates include one advertised tool/request/response, not billed model usage. No model-driven selection benchmark, CPU or peak process-family memory measurement; no cache or speedup claim.",
       host: `${process.platform}/${process.arch}`,
       scope:
         "real sigrok UART VCD through compiled CLI/MCP; no physical acquisition",
-      ...(await completeVerifierRun(run)),
+      ...verifier,
     },
     null,
     2,

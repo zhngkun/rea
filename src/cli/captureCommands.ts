@@ -1,99 +1,93 @@
-import { z } from "incur";
-import type { PacketCaptureService } from "../application/captures/PacketCaptureService.js";
-import { AnalysisError } from "../domain/analysisErrorBase.js";
-import { analysisErrorWithCleanupFailure } from "../domain/analysisErrorCleanup.js";
-import { ProviderCleanupError } from "../domain/providerCleanupError.js";
-import { resolve } from "node:path";
-import { createPacketCaptureService } from "../composition/captures.js";
-import {
-  packetCaptureOptionsSchema,
-  packetCaptureSelectorBudgetIssue,
-  withinPacketCaptureSelectorBudget,
-} from "../domain/captures/packetCapture.js";
-import { CLI_COMMANDS } from "../cliCommandNames.js";
-import { logCliCommand } from "../cliLogging.js";
-import { projectAnalysisError } from "../domain/analysisErrorProjection.js";
 import type { Logger } from "pino";
+
+import type { PacketCaptureService } from "../application/captures/PacketCaptureService.js";
+import { createPacketCaptureService } from "../composition/captures.js";
+import { CAPTURE_TOOL_CONTRACTS } from "../contracts/captures/captureToolContracts.js";
+import { contractNamed } from "./contractCliDescription.js";
+import { registerContractCommand } from "./contractCommand.js";
+import {
+  analyzeWithService,
+  inspectWithService,
+} from "./contractCommandRunners.js";
+import { PRODUCER_LIMITS_HELP } from "./producerLimitsOption.js";
 import type { CliInstance } from "./types.js";
-import { withCommandCancellation } from "./commandCancellation.js";
+
 export const registerCaptureCommands = (
   cli: CliInstance,
   logger: Logger,
   environment: Readonly<NodeJS.ProcessEnv>,
   service: Pick<
     PacketCaptureService,
-    "inspect" | "close"
+    "inspect" | "inspectFields" | "close"
   > = createPacketCaptureService(environment),
 ): void => {
-  cli.command(CLI_COMMANDS.inspectPacketCapture, {
-    description:
-      "Inspect an existing packet capture with caller-supplied TShark",
-    args: z.object({ path: z.string().describe("Local packet capture") }),
-    options: z
-      .object({
-        ...packetCaptureOptionsSchema.shape,
-        match_limit: z
-          .number()
-          .int()
-          .positive()
-          .optional()
-          .describe("Returned matching frames per page; default 50"),
-        all_matches: z
-          .boolean()
-          .default(false)
-          .describe(
+  const close = () => service.close();
+  registerContractCommand(
+    cli,
+    logger,
+    contractNamed(CAPTURE_TOOL_CONTRACTS, "inspect_packet_fields"),
+    {
+      description: "Search installed TShark protocol and field definitions",
+      jsonText: ["producer_limits"],
+      nullFlags: {
+        limit: {
+          key: "all",
+          description: "Return all remaining matches within resource limits",
+        },
+      },
+      fields: {
+        producer_limits: { description: PRODUCER_LIMITS_HELP },
+        limit: {
+          description: "Maximum matching records to return; defaults to 50",
+        },
+      },
+    },
+    analyzeWithService(
+      () => ({
+        inspect: (input, options) => service.inspectFields(input, options),
+        close,
+      }),
+      "tshark-capture",
+    ),
+  );
+  registerContractCommand(
+    cli,
+    logger,
+    contractNamed(CAPTURE_TOOL_CONTRACTS, "inspect_packet_capture"),
+    {
+      description:
+        "Inspect an existing packet capture with caller-supplied TShark",
+      positionals: ["path"],
+      callerPaths: ["path"],
+      jsonText: ["producer_limits"],
+      nullFlags: {
+        match_limit: {
+          key: "all_matches",
+          description:
             "Return all remaining matching frames instead of a bounded page",
-          ),
-      })
-      .superRefine((options, context) => {
-        if (options.all_matches && options.match_limit !== undefined)
-          context.addIssue({
-            code: "custom",
-            path: ["all_matches"],
-            message: "all_matches and match_limit are mutually exclusive",
-          });
-      })
-      .refine(
-        withinPacketCaptureSelectorBudget,
-        packetCaptureSelectorBudgetIssue,
-      ),
-    run: ({ args, options: { all_matches, ...options } }) =>
-      withCommandCancellation((signal) =>
-        logCliCommand(logger, CLI_COMMANDS.inspectPacketCapture, async () => {
-          const result = await service.inspect(
-            {
-              ...options,
-              ...(all_matches ? { match_limit: null } : {}),
-              path: resolve(args.path),
-            },
-            { signal },
-          );
-          // A one-shot command must retry retained cleanup before discarding its owner.
-          try {
-            await service.close();
-          } catch (cause) {
-            const cleanup =
-              cause instanceof AnalysisError
-                ? cause
-                : new ProviderCleanupError(
-                    "tshark-capture",
-                    [],
-                    { reason: String(cause) },
-                    { cause, operation: "inspect_packet_capture" },
-                  );
-            if (result.ok) cleanup.retainPartialObservation(result.value);
-            return projectAnalysisError(
-              result.ok
-                ? cleanup
-                : analysisErrorWithCleanupFailure(
-                    result.error,
-                    cleanup,
-                    "inspect_packet_capture",
-                  ),
-            );
-          }
-          return result.ok ? result.value : projectAnalysisError(result.error);
-        }),
-      ),
-  });
+        },
+      },
+      crossFieldRules: "argv",
+      fields: {
+        path: { description: "Local packet capture" },
+        producer_limits: { description: PRODUCER_LIMITS_HELP },
+        display_filter: { name: "display_filter" },
+        decode_as: { name: "decode_as" },
+        packet_limit: { name: "packet_limit" },
+        two_pass: { name: "two_pass" },
+        match_offset: { name: "match_offset" },
+        match_limit: {
+          name: "match_limit",
+          description: "Returned matching frames per page; default 50",
+        },
+      },
+    },
+    inspectWithService(
+      () => ({
+        inspect: (input, options) => service.inspect(input, options),
+        close,
+      }),
+      "tshark-capture",
+    ),
+  );
 };

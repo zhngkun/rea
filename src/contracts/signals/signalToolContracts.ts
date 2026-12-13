@@ -1,17 +1,55 @@
 import {
+  inspectSignalDecodersInputSchema,
+  signalDecodersSchema,
+} from "../../domain/signals/signalDecoders.js";
+import {
   decodeSignalRecordingInputSchema,
   signalRecordingSchema,
 } from "../../domain/signals/signalRecording.js";
 import type { ToolContract } from "../toolContractTypes.js";
-import { toolContractMetadata } from "../toolEffects.js";
+import { toolContractMetadata, toolEffects } from "../toolEffects.js";
 import { evidenceResultOf } from "../toolOutputSchemaPrimitives.js";
 export const SIGNAL_TOOL_CONTRACTS = [
   {
-    name: "decode_signal_recording",
-    ...toolContractMetadata("decode_signal_recording"),
+    name: "inspect_signal_decoders",
+    availability: { host: "signalRecording" },
+    cli: true,
+    ...toolContractMetadata(
+      "inspect_signal_decoders",
+      toolEffects({
+        mutatesSession: true,
+        launchesProcess: true,
+        writesFilesystem: true,
+      }),
+    ),
     kind: "artifact-provider",
     description:
-      "Decode an existing local logic/signal recording on Linux with sigrok-cli 0.7.2 and util-linux prlimit. Supply decoder stack, channels and options explicitly; optionally select input format and annotation classes. Return 50 literal output lines by default, with line_offset/line_limit paging; line_limit:null requests all remaining lines. Output windows count display lines, not annotations or samples, and do not shorten decoding. Preserve selected text, sample ranges, stderr, source/tool identity and coverage inline. Configure absolute REA_SIGROK_COMMAND. File-only analysis; no hardware acquisition or device communication. Empty output does not prove absence of traffic.",
+      "List installed sigrok decoder IDs/names, or supply an exact decoder ID to inspect its channel/option help. Use returned IDs/options with decode_signal_recording. query matches a case-insensitive literal substring; offset/limit pages matches (default 50; null means all remaining). Returns original help lines, coverage and current tool identity. Requires Linux, REA_SIGROK_COMMAND and prlimit. Each call probes again; decoder modules are trusted but not fully fingerprinted. No recording, target, hardware scan or acquisition.",
+    inputSchema: inspectSignalDecodersInputSchema,
+    outputSchema: evidenceResultOf(signalDecodersSchema),
+    examples: [
+      { title: "Find installed UART decoders", input: { query: "uart" } },
+      {
+        title: "Read the installed UART baud-rate option",
+        input: { decoder: "uart", query: "baud" },
+      },
+    ],
+  },
+  {
+    name: "decode_signal_recording",
+    availability: { host: "signalRecording" },
+    cli: true,
+    ...toolContractMetadata(
+      "decode_signal_recording",
+      toolEffects({
+        mutatesSession: true,
+        launchesProcess: true,
+        writesFilesystem: true,
+      }),
+    ),
+    kind: "artifact-provider",
+    description:
+      "Decode a saved logic/signal recording with an explicitly selected sigrok decoder stack, channels and options. Returns literal text, sample ranges, diagnostics, source/tool identity and coverage. line_offset/line_limit page display lines (default 50; null means all remaining), not annotations or samples; paging does not shorten decoding. Requires Linux, sigrok-cli 0.7.2 through absolute REA_SIGROK_COMMAND, and prlimit. No acquisition or device communication. Empty output does not prove absent traffic.",
     inputSchema: decodeSignalRecordingInputSchema,
     outputSchema: evidenceResultOf(signalRecordingSchema),
     examples: [

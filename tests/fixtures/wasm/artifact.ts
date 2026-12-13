@@ -1,5 +1,8 @@
 import { createHash } from "node:crypto";
-import { createAnalysisExecution } from "../../../src/application/AnalysisProvider.js";
+import { createEvidence } from "../../../src/domain/evidence.js";
+import type { WasmInterface } from "../../../src/domain/wasm/wasmInterface.js";
+import { createAnalysisExecution } from "../../../src/ports/AnalysisProvider.js";
+import type { WasmArtifactExecution } from "../../../src/ports/wasm/WasmArtifactPort.js";
 import type { WasmArtifact } from "../../../src/domain/wasm/wasmArtifact.js";
 /** Source-owned transport seam; upstream binaries are verified in a separate lane. */
 export const wasmArtifactFixture = (
@@ -10,6 +13,8 @@ export const wasmArtifactFixture = (
   sections: [],
   imports: [],
   exports: [],
+  debug_name_metadata: "not-present",
+  custom_section_warnings: [],
   headers: "",
   details: "",
   wat: {
@@ -30,7 +35,7 @@ export const wasmArtifactFixture = (
         arguments:
           tool === "wasm-objdump"
             ? ["-h", "-x", "module.wasm"]
-            : ["--enable-all", "module.wasm"],
+            : ["--enable-all", "--ignore-custom-section-errors", "module.wasm"],
       }),
     ),
     timeout_ms: 30_000,
@@ -42,8 +47,32 @@ export const wasmArtifactFixture = (
   network_fetch: "not-performed" as const,
   limitations: ["Source-owned transport seam."],
 });
-export const wasmArtifactExecution = (value = wasmArtifactFixture()) =>
-  createAnalysisExecution(
+export const wasmEvidenceFixture = (
+  interfaceFacts?: WasmInterface,
+  format: "file" | "pe" = "file",
+) => {
+  const report = wasmArtifactFixture();
+  if (interfaceFacts !== undefined) report.interface = interfaceFacts;
+  return createEvidence(
+    {
+      path: report.artifact.path,
+      sha256: report.artifact.sha256,
+      format,
+    },
+    { id: "fixture", name: "typed fixture", version: "1" },
+    {
+      operation: "inspect_wasm_artifact",
+      parameters: { path: report.artifact.path },
+      result: report,
+      confidence: "observed",
+    },
+  );
+};
+
+export const wasmArtifactExecution = (
+  value = wasmArtifactFixture(),
+): WasmArtifactExecution => {
+  return createAnalysisExecution(
     value,
     { id: "fixture-wabt", name: "Source-owned WABT seam", version: "1" },
     {
@@ -55,3 +84,4 @@ export const wasmArtifactExecution = (value = wasmArtifactFixture()) =>
       limitations: value.limitations,
     },
   );
+};
